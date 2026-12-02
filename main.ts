@@ -470,7 +470,7 @@ const ids = readdirSync(I).sort();
 const puzzles = ids.map((id) => ({ id, ...parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')) }));
 puzzles.sort((a, b) => a.W * a.H - b.W * b.H);
 // Deterministic work budget: a global conflict pool, small puzzles first.
-let pool = 190000;
+let pool = 165000;
 for (let pi = 0; pi < puzzles.length; pi++) {
   const p = puzzles[pi];
   const cells = p.W * p.H;
