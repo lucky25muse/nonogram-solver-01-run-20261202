@@ -76,7 +76,32 @@ function lineProbs(runs, n) {
 
 // ---------- CNF encoding ----------
 function encode(W, H, rows, cols) {
-  const clauses = [];
+  // Clauses are written straight into growable typed arrays (flat literals +
+  // start offsets). Collecting them as JS arrays first would hold well over
+  // 100 MB of array objects for a large puzzle, and several encodings stay
+  // alive at once; the flat form costs a few MB.
+  let flatBuf = new Int32Array(1 << 18);
+  let flatLen = 0;
+  let offsBuf = new Int32Array(1 << 15);
+  let nClauses = 0;
+  let nBin = 0;
+  const clauses = {
+    push(lits) {
+      if (flatLen + lits.length > flatBuf.length) {
+        const nb = new Int32Array(Math.max(flatBuf.length * 2, flatLen + lits.length));
+        nb.set(flatBuf.subarray(0, flatLen));
+        flatBuf = nb;
+      }
+      if (nClauses + 2 > offsBuf.length) {
+        const nb = new Int32Array(offsBuf.length * 2);
+        nb.set(offsBuf.subarray(0, nClauses + 1));
+        offsBuf = nb;
+      }
+      offsBuf[nClauses++] = flatLen;
+      for (let j = 0; j < lits.length; j++) flatBuf[flatLen++] = lits[j];
+      if (lits.length === 2) nBin++;
+    },
+  };
   const decidable = [];
   let top = W * H;
   const newVar = (decide = false) => { const v = ++top; if (decide) decidable.push(v); return v; };
@@ -137,27 +162,51 @@ function encode(W, H, rows, cols) {
   }
   for (let y = 0; y < H; y++) line(rows[y], Array.from({ length: W }, (_, x) => cell(x, y)));
   for (let x = 0; x < W; x++) line(cols[x], Array.from({ length: H }, (_, y) => cell(x, y)));
-  return { clauses, nVars: top, decidable };
+  offsBuf[nClauses] = flatLen;
+  return {
+    flat: flatBuf.slice(0, flatLen),
+    offs: offsBuf.slice(0, nClauses + 1),
+    nBin, nVars: top, decidable,
+  };
 }
 
-// ---------- CDCL (clause pool, binary implication lists, watched literals, VSIDS, 1UIP, LBD restarts) ----------
+// ---------- CDCL (clause pool, binary implication lists, watched literals, VMTF, 1UIP, LBD restarts) ----------
 class Solver {
-  constructor(nVars, decidable) {
+  // sizing (optional): {poolInts, implEntries} pre-sizes the clause pool and
+  // binary-implication storage from the encoding, so the common case needs no
+  // doubling growth (each growth briefly holds old + new arrays). Learnt
+  // clauses still grow the arrays on demand.
+  constructor(nVars, decidable, sizing) {
     this.n = nVars;
     this.decidable = decidable;
-    this.pool = new Int32Array(1 << 21);
+    const poolInts = sizing ? sizing.poolInts : 1 << 21;
+    const implEntries = sizing ? sizing.implEntries : 1 << 20;
+    this.pool = new Int32Array(poolInts);
     this.poolLen = 0;
-    this.allClauses = []; // offsets of len>=2 clauses
-    // Watch lists: per-literal Int32Array stacks with manual lengths (append order
-    // matches plain arrays, so propagation order is unchanged).
-    this.watchData = new Array(2 * (nVars + 1));
+    // Clause offset lists as growable typed arrays (JS arrays here churn the
+    // GC heap on long solves: one push per learnt clause, one filter per
+    // reduceDB).
+    this.allOff = new Int32Array(1 << 15);
+    this.allOffLen = 0;
+    this.learntOff = new Int32Array(1 << 14);
+    this.learntOffLen = 0;
+    // Watch lists: per-literal segments in one shared arena (start/len/cap
+    // per literal; a full segment relocates to the arena end with doubled
+    // capacity). Append order matches plain arrays, so propagation order is
+    // unchanged, but tens of thousands of tiny Int32Array objects become
+    // three typed arrays.
+    this.watchStart = new Int32Array(2 * (nVars + 1)).fill(-1);
     this.watchLen = new Int32Array(2 * (nVars + 1));
+    this.watchCap = new Int32Array(2 * (nVars + 1));
+    this.watchArena = new Int32Array(1 << 16);
+    this.watchArenaLen = 0;
+    this.lbdBuckets = Array.from({ length: 256 }, () => []);
     // Binary implications: flat append-order linked lists over typed arrays.
     this.implHead = new Int32Array(2 * (nVars + 1)).fill(-1);
     this.implTail = new Int32Array(2 * (nVars + 1)).fill(-1);
-    this.implNext = new Int32Array(1 << 20);
-    this.implLit = new Int32Array(1 << 20);
-    this.implOff = new Int32Array(1 << 20);
+    this.implNext = new Int32Array(implEntries);
+    this.implLit = new Int32Array(implEntries);
+    this.implOff = new Int32Array(implEntries);
     this.implLen = 0;
     this.assign = new Int8Array(nVars + 1);
     this.level = new Int32Array(nVars + 1);
@@ -183,7 +232,6 @@ class Solver {
     this.lbdWindow = [];
     this.lbdWindowSum = 0;
     this.deleted = 0;
-    this.learntClauses = [];
     this.learntBuf = [];
     this.minStack = [];
     this.minToclear = [];
@@ -193,17 +241,39 @@ class Solver {
   litIdx(l) { return l > 0 ? 2 * l : -2 * l + 1; }
   val(l) { const a = this.assign[l > 0 ? l : -l]; return l > 0 ? a : -a; }
   pushWatch(idx, off) {
-    let data = this.watchData[idx];
     const len = this.watchLen[idx];
-    if (!data) { data = new Int32Array(4); this.watchData[idx] = data; }
-    if (len === data.length) {
-      const nd = new Int32Array(len * 2);
-      nd.set(data);
-      this.watchData[idx] = nd;
-      data = nd;
+    if (len === this.watchCap[idx]) {
+      const newCap = Math.max(4, this.watchCap[idx] * 2);
+      if (this.watchArenaLen + newCap > this.watchArena.length) {
+        const na = new Int32Array(Math.max(this.watchArena.length * 2, this.watchArenaLen + newCap));
+        na.set(this.watchArena.subarray(0, this.watchArenaLen));
+        this.watchArena = na;
+      }
+      const ns = this.watchArenaLen;
+      const os = this.watchStart[idx];
+      if (os >= 0) for (let i = 0; i < len; i++) this.watchArena[ns + i] = this.watchArena[os + i];
+      this.watchStart[idx] = ns;
+      this.watchCap[idx] = newCap;
+      this.watchArenaLen += newCap;
     }
-    data[len] = off;
+    this.watchArena[this.watchStart[idx] + len] = off;
     this.watchLen[idx] = len + 1;
+  }
+  pushAllOff(off) {
+    if (this.allOffLen === this.allOff.length) {
+      const nb = new Int32Array(this.allOff.length * 2);
+      nb.set(this.allOff);
+      this.allOff = nb;
+    }
+    this.allOff[this.allOffLen++] = off;
+  }
+  pushLearntOff(off) {
+    if (this.learntOffLen === this.learntOff.length) {
+      const nb = new Int32Array(this.learntOff.length * 2);
+      nb.set(this.learntOff);
+      this.learntOff = nb;
+    }
+    this.learntOff[this.learntOffLen++] = off;
   }
   pushImpl(idx, lit, off) {
     if (this.implLen === this.implNext.length) {
@@ -240,8 +310,8 @@ class Solver {
       return -1;
     }
     const off = this.allocClause(lits, learnt);
-    this.allClauses.push(off);
-    if (learnt) this.learntClauses.push(off);
+    this.pushAllOff(off);
+    if (learnt) this.pushLearntOff(off);
     if (lits.length === 2) {
       this.pushImpl(this.litIdx(-lits[0]), lits[1], off);
       this.pushImpl(this.litIdx(-lits[1]), lits[0], off);
@@ -250,6 +320,24 @@ class Solver {
       this.pushWatch(this.litIdx(-lits[1]), off);
     }
     return off;
+  }
+  // Load a flattened encoding (see encode()). Clause order is preserved, so
+  // propagation order matches loading the clause list directly.
+  addFlatClauses(enc) {
+    const { flat, offs } = enc;
+    for (let i = 0; i + 1 < offs.length; i++) {
+      const s = offs[i], e = offs[i + 1];
+      if (e - s === 1) { if (!this.enqueue(flat[s], -1)) this.ok = false; continue; }
+      const off = this.allocClause(flat.subarray(s, e), false);
+      this.pushAllOff(off);
+      if (e - s === 2) {
+        this.pushImpl(this.litIdx(-flat[s]), flat[s + 1], off);
+        this.pushImpl(this.litIdx(-flat[s + 1]), flat[s], off);
+      } else {
+        this.pushWatch(this.litIdx(-flat[s]), off);
+        this.pushWatch(this.litIdx(-flat[s + 1]), off);
+      }
+    }
   }
   enqueue(l, reason) {
     const v = l > 0 ? l : -l, val = l > 0 ? 1 : -1;
@@ -283,19 +371,20 @@ class Solver {
         }
       }
       // watched clauses (typed-array stack, compacted in place)
-      const ws = this.watchData[pIdx];
-      if (!ws) continue;
+      const wsStart = this.watchStart[pIdx];
+      if (wsStart < 0) continue;
+      let arena = this.watchArena;
       const wsLen = this.watchLen[pIdx];
       let i = 0, j = 0;
       while (i < wsLen) {
-        const off = ws[i];
+        const off = arena[wsStart + i];
         const len = pool[off];
         if (len === 0) { i++; continue; }
         let w0 = pool[off + 2], w1 = pool[off + 3];
         if (w0 === -p) { pool[off + 2] = w1; pool[off + 3] = -p; w0 = w1; w1 = -p; }
-        if (w1 !== -p) { ws[j++] = off; i++; continue; }
+        if (w1 !== -p) { arena[wsStart + j++] = off; i++; continue; }
         const a0 = assign[w0 > 0 ? w0 : -w0];
-        if ((w0 > 0 ? a0 : -a0) === 1) { ws[j++] = off; i++; continue; }
+        if ((w0 > 0 ? a0 : -a0) === 1) { arena[wsStart + j++] = off; i++; continue; }
         let found = false;
         for (let k = 2; k < len; k++) {
           const lk = pool[off + 2 + k];
@@ -303,13 +392,14 @@ class Solver {
           if ((lk > 0 ? ak : -ak) !== -1) {
             pool[off + 3] = lk; pool[off + 2 + k] = w1;
             this.pushWatch(lk > 0 ? 2 * lk + 1 : -2 * lk, off);
+            arena = this.watchArena; // pushWatch may have grown the arena
             found = true; break;
           }
         }
         if (found) { i++; continue; }
-        ws[j++] = off; i++;
+        arena[wsStart + j++] = off; i++;
         if ((w0 > 0 ? a0 : -a0) === -1) {
-          while (i < wsLen) ws[j++] = ws[i++];
+          while (i < wsLen) arena[wsStart + j++] = arena[wsStart + i++];
           this.watchLen[pIdx] = j;
           this.qhead = trail.length;
           return off;
@@ -341,7 +431,8 @@ class Solver {
     let prev = -1;
     const push = (v) => { this.qPrev[v] = -1; this.qNext[v] = prev; if (prev >= 0) this.qPrev[prev] = v; else this.qTail = v; prev = v; };
     if (this.orderList) {
-      const inList = new Uint8Array(this.n + 1);
+      const inList = this.qInList ??= new Uint8Array(this.n + 1);
+      inList.fill(0);
       for (let i = this.orderList.length - 1; i >= 0; i--) { const v = this.orderList[i]; if (this.decidable[v] && !inList[v]) { push(v); inList[v] = 1; } }
       for (let v = this.n; v >= 1; v--) if (this.decidable[v] && !inList[v]) push(v);
     } else {
@@ -371,6 +462,40 @@ class Solver {
       this.varInc *= 1e-100;
     }
     if (this.decidable[v]) this.qBump(v);
+  }
+  minRedundant(p0, abstractLevels) {
+    const pool = this.pool;
+    const toclear = this.minToclear;
+    const stack = this.minStack;
+    stack.length = 0;
+    stack.push(p0);
+    const top = toclear.length;
+    while (stack.length) {
+      const q0 = stack.pop();
+      const cid2 = this.reason[Math.abs(q0)];
+      if (cid2 < 0) {
+        for (let i = top; i < toclear.length; i++) this.seen[toclear[i]] = 0;
+        toclear.length = top;
+        return false;
+      }
+      const len2 = pool[cid2];
+      for (let j = 0; j < len2; j++) {
+        const q = pool[cid2 + 2 + j], v = Math.abs(q);
+        if (v === Math.abs(q0)) continue;
+        if (!this.seen[v] && this.level[v] > 0) {
+          if (this.reason[v] >= 0 && (abstractLevels & (1 << (this.level[v] & 31))) !== 0) {
+            this.seen[v] = 1;
+            stack.push(q);
+            toclear.push(v);
+          } else {
+            for (let i = top; i < toclear.length; i++) this.seen[toclear[i]] = 0;
+            toclear.length = top;
+            return false;
+          }
+        }
+      }
+    }
+    return true;
   }
   analyze(confl) {
     const pool = this.pool;
@@ -406,51 +531,19 @@ class Solver {
     learnt[0] = -p;
     // Glucose-style learnt-clause minimization (abstract levels + reason DFS).
     // seen[] is still set for learnt[1..] vars here.
-    if (learnt.length > 1) {
+    if (learnt.length > 1 && learnt.length <= 40) {
       let abstractLevels = 0;
       for (let i = 1; i < learnt.length; i++) abstractLevels |= 1 << (this.level[Math.abs(learnt[i])] & 31);
       this.seen[Math.abs(learnt[0])] = 1;
       const toclear = this.minToclear;
       toclear.length = 0;
-      const stack = this.minStack;
-      const redundant = (p0) => {
-        stack.length = 0;
-        stack.push(p0);
-        const top = toclear.length;
-        while (stack.length) {
-          const q0 = stack.pop();
-          const cid2 = this.reason[Math.abs(q0)];
-          if (cid2 < 0) {
-            for (let i = top; i < toclear.length; i++) this.seen[toclear[i]] = 0;
-            toclear.length = top;
-            return false;
-          }
-          const len2 = pool[cid2];
-          for (let j = 0; j < len2; j++) {
-            const q = pool[cid2 + 2 + j], v = Math.abs(q);
-            if (v === Math.abs(q0)) continue;
-            if (!this.seen[v] && this.level[v] > 0) {
-              if (this.reason[v] >= 0 && (abstractLevels & (1 << (this.level[v] & 31))) !== 0) {
-                this.seen[v] = 1;
-                stack.push(q);
-                toclear.push(v);
-              } else {
-                for (let i = top; i < toclear.length; i++) this.seen[toclear[i]] = 0;
-                toclear.length = top;
-                return false;
-              }
-            }
-          }
-        }
-        return true;
-      };
       const origVars = this.minOrig;
       origVars.length = 0;
       for (let i = 0; i < learnt.length; i++) origVars.push(Math.abs(learnt[i]));
       let w = 1;
       for (let i = 1; i < learnt.length; i++) {
         const lit = learnt[i];
-        if (this.reason[Math.abs(lit)] < 0 || !redundant(lit)) learnt[w++] = lit;
+        if (this.reason[Math.abs(lit)] < 0 || !this.minRedundant(lit, abstractLevels)) learnt[w++] = lit;
       }
       learnt.length = w;
       for (const v of toclear) this.seen[v] = 0;
@@ -477,18 +570,19 @@ class Solver {
     const pool = this.pool;
     // Bucket learnt clauses by LBD (counting order = stable sort by LBD desc),
     // then examine the first half as deletion slots, exactly as a sorted scan would.
-    const buckets = new Array(256);
+    // Buckets are scratch arrays reused across calls.
+    const buckets = this.lbdBuckets;
+    for (let i = 0; i < 256; i++) buckets[i].length = 0;
     let alive = 0;
-    for (const off of this.learntClauses) {
+    for (let i = 0; i < this.learntOffLen; i++) {
+      const off = this.learntOff[i];
       if (pool[off] === 0) continue;
-      const lbd = pool[off + 1] & 255;
-      (buckets[lbd] ??= []).push(off);
+      buckets[pool[off + 1] & 255].push(off);
       alive++;
     }
     let slots = Math.floor(alive / 2);
     for (let lbd = 255; lbd >= 0 && slots > 0; lbd--) {
       const b = buckets[lbd];
-      if (!b) continue;
       for (const off of b) {
         if (slots <= 0) break;
         slots--;
@@ -505,18 +599,70 @@ class Solver {
         this.deleted++;
       }
     }
-    this.learntClauses = this.learntClauses.filter((off) => pool[off] > 0);
-    if (this.deleted > 4000) {
-      // rebuild watch lists without deleted clauses
-      this.watchLen.fill(0);
-      for (const off of this.allClauses) {
-        if (pool[off] >= 3) {
-          this.pushWatch(this.litIdx(-pool[off + 2]), off);
-          this.pushWatch(this.litIdx(-pool[off + 3]), off);
-        }
-      }
-      this.deleted = 0;
+    // Drop deleted offsets from the learnt list in place.
+    let w = 0;
+    for (let i = 0; i < this.learntOffLen; i++) {
+      const off = this.learntOff[i];
+      if (pool[off] > 0) this.learntOff[w++] = off;
     }
+    this.learntOffLen = w;
+    if (this.deleted > 12000) this.compactPool();
+  }
+  // Reclaim the space of deleted learnt clauses: copy every live clause into
+  // a fresh pool and remap the offsets held in reason[], the binary
+  // implication lists and the watch lists. Without this the pool only ever
+  // grows (deleted clauses keep their slots), and a long solve's pool alone
+  // can exceed the memory cap. Deleted clauses are never binary (binary
+  // learnt clauses have LBD <= 2 and reduceDB keeps those) and never a
+  // current reason, so every offset still referenced names a live clause.
+  compactPool() {
+    const pool = this.pool;
+    let aliveInts = 0;
+    for (let i = 0; i < this.allOffLen; i++) {
+      const off = this.allOff[i];
+      if (pool[off] > 0) aliveInts += pool[off] + 2;
+    }
+    const np = new Int32Array(aliveInts + (1 << 18));
+    // Offset remap as a typed array indexed by old offset (a Map of ~200k
+    // entries per compaction churns the GC heap far more).
+    if (!this.remapBuf || this.remapBuf.length < this.poolLen) this.remapBuf = new Int32Array(this.poolLen);
+    const remap = this.remapBuf;
+    remap.fill(-1, 0, this.poolLen);
+    let w = 0, wa = 0;
+    for (let i = 0; i < this.allOffLen; i++) {
+      const off = this.allOff[i];
+      const len = pool[off];
+      if (len === 0) continue;
+      remap[off] = w;
+      np[w] = len;
+      np[w + 1] = pool[off + 1];
+      for (let j = 0; j < len; j++) np[w + 2 + j] = pool[off + 2 + j];
+      this.allOff[wa++] = w;
+      w += len + 2;
+    }
+    this.allOffLen = wa;
+    let wl = 0;
+    for (let i = 0; i < this.learntOffLen; i++) {
+      const no = remap[this.learntOff[i]];
+      if (no >= 0) this.learntOff[wl++] = no;
+    }
+    this.learntOffLen = wl;
+    for (let v = 1; v <= this.n; v++) if (this.reason[v] >= 0) this.reason[v] = remap[this.reason[v]];
+    for (let e = 0; e < this.implLen; e++) this.implOff[e] = remap[this.implOff[e]];
+    this.pool = np;
+    this.poolLen = w;
+    this.watchLen.fill(0);
+    this.watchCap.fill(0);
+    this.watchStart.fill(-1);
+    this.watchArenaLen = 0;
+    for (let i = 0; i < this.allOffLen; i++) {
+      const off = this.allOff[i];
+      if (np[off] >= 3) {
+        this.pushWatch(this.litIdx(-np[off + 2]), off);
+        this.pushWatch(this.litIdx(-np[off + 3]), off);
+      }
+    }
+    this.deleted = 0;
   }
   // CDCL under assumptions (MiniSat-style): the first decisions are the
   // assumption literals; if one proves false, extract an unsatisfiable core
@@ -595,13 +741,20 @@ class Solver {
     }
     return { status: 'budget', core: [] };
   }
+  // Budget is a conflict delta for this call (like solveAssumptions), and the
+  // call starts from decision level 0, so one Solver can serve several
+  // attempts in sequence with learnt clauses and activities persisting.
+  // On a fresh solver (conflicts = 0, empty trail) this is identical to an
+  // absolute budget.
   solve(conflictBudget) {
     if (!this.ok) return false;
+    this.cancelUntil(0);
     this.qInit();
     if (this.propagate() !== -1) return false;
+    const startConflicts = this.conflicts;
     let sinceReduce = 0;
     let restarts = 0;
-    while (this.conflicts < conflictBudget) {
+    while (this.conflicts - startConflicts < conflictBudget) {
       const confl = this.propagate();
       if (confl !== -1) {
         this.conflicts++; sinceReduce++;
@@ -673,32 +826,61 @@ function verifyGrid(p, grid) {
   for (let x = 0; x < p.W; x++) { const col = []; for (let y = 0; y < p.H; y++) col.push(grid[y * p.W + x]); if (JSON.stringify(runsOf(col)) !== JSON.stringify(p.cols[x])) return false; }
   return true;
 }
-// One CDCL attempt. opts: {marg (BP marginals or null), units [[ci,v]...], order (bool), budget}
-function cdclAttempt(p, enc, opts) {
+// Build a solver for a puzzle's encoding once; attempts then share it, so
+// learnt clauses persist across attempts and the clause pool is built once
+// instead of per attempt.
+function makeSolver(p, enc) {
   const dec = new Uint8Array(enc.nVars + 1);
   for (let v = 1; v <= p.W * p.H; v++) dec[v] = 1;
   for (const v of enc.decidable) dec[v] = 1;
-  const solver = new Solver(enc.nVars, dec);
+  const solver = new Solver(enc.nVars, dec, {
+    poolInts: enc.flat.length + 2 * enc.offs.length + (1 << 19),
+    implEntries: 2 * enc.nBin + (1 << 16),
+  });
+  solver.addFlatClauses(enc);
+  return solver;
+}
+// One CDCL attempt on a shared solver. opts: {marg (BP marginals or null),
+// units [[ci,v]...], order (bool), budget}. Units run as assumptions (same
+// sat/unsat meaning for the attempt; learnt clauses stay valid afterwards).
+// Polarity is (re)set after backing out to level 0, because phase saving
+// would otherwise overwrite it with the previous attempt's phases.
+function attemptWith(solver, p, opts) {
+  solver.cancelUntil(0);
   if (opts.marg) {
     for (let i = 0; i < p.W * p.H; i++) solver.polarity[i + 1] = opts.marg[i] >= 0.5 ? 1 : -1;
-    if (opts.order) {
-      solver.orderList = Array.from({ length: p.W * p.H }, (_, i) => i + 1)
-        .sort((a, b) => Math.abs(opts.marg[b - 1] - 0.5) - Math.abs(opts.marg[a - 1] - 0.5) || a - b);
-    }
+    solver.orderList = opts.order
+      ? Array.from({ length: p.W * p.H }, (_, i) => i + 1)
+          .sort((a, b) => Math.abs(opts.marg[b - 1] - 0.5) - Math.abs(opts.marg[a - 1] - 0.5) || a - b)
+      : null;
   } else {
     const rp = p.rows.map((c) => lineProbs(c, p.W));
     const cp = p.cols.map((c) => lineProbs(c, p.H));
     for (let y = 0; y < p.H; y++) for (let x = 0; x < p.W; x++) solver.polarity[y * p.W + x + 1] = (rp[y][x] + cp[x][y]) / 2 >= 0.5 ? 1 : -1;
+    solver.orderList = null;
   }
-  for (const [ci, v] of opts.units) solver.addClause([v === 1 ? ci + 1 : -(ci + 1)]);
-  for (const c of enc.clauses) solver.addClause(c);
-  const res = solver.solve(opts.budget);
+  const before = solver.conflicts;
+  let solved = false, unsat = false;
+  if (opts.units && opts.units.length) {
+    const assum = opts.units.map(([ci, v]) => (v === 1 ? ci + 1 : -(ci + 1)));
+    const r = solver.solveAssumptions(assum, opts.budget);
+    solved = r.status === 'sat';
+    unsat = r.status === 'unsat';
+  } else {
+    const res = solver.solve(opts.budget);
+    solved = res === true;
+    unsat = res === false;
+  }
   const grid = new Int8Array(p.W * p.H);
   for (let i = 0; i < grid.length; i++) {
     const a = solver.assign[i + 1];
     grid[i] = a !== 0 ? (a > 0 ? 1 : 0) : (opts.marg ? (opts.marg[i] >= 0.5 ? 1 : 0) : 0);
   }
-  return { solved: res === true, unsat: res === false, grid, conflicts: solver.conflicts };
+  return { solved, unsat, grid, conflicts: solver.conflicts - before };
+}
+// One CDCL attempt on a fresh solver (small puzzles; freed after the puzzle).
+function cdclAttempt(p, enc, opts) {
+  return attemptWith(makeSolver(p, enc), p, opts);
 }
 
 // ---------- belief propagation + GAC decimation ----------
@@ -712,6 +894,8 @@ class BP {
     for (const L of this.lines) { const n = L.idxs.length, S = L.auto.S; L.F = new Float64Array((n + 1) * S); L.B = new Float64Array((n + 1) * S); L.Fu = new Uint8Array((n + 1) * S); L.Bu = new Uint8Array((n + 1) * S); }
     this.mR = new Float64Array(p.W * p.H).fill(0.5);
     this.mC = new Float64Array(p.W * p.H).fill(0.5);
+    this.pR = new Float64Array(p.W * p.H);
+    this.pC = new Float64Array(p.W * p.H);
     this.fixed = new Int8Array(p.W * p.H).fill(-1);
     this.trail = [];
     this.cellLines = Array.from({ length: p.W * p.H }, () => []);
@@ -759,7 +943,8 @@ class BP {
   run(maxIter, damping = 0.3, tol = 1e-6) {
     for (let it = 0; it < maxIter; it++) {
       this.itersUsed++;
-      const pR = Float64Array.from(this.mR), pC = Float64Array.from(this.mC);
+      const pR = this.pR, pC = this.pC;
+      pR.set(this.mR); pC.set(this.mC);
       for (const L of this.lines) if (L.isRow) { if (!this.lineMsgs(L, this.mC, this.mR, damping)) return { ok: false, iter: it }; }
       for (const L of this.lines) if (!L.isRow) { if (!this.lineMsgs(L, this.mR, this.mC, damping)) return { ok: false, iter: it }; }
       let mx = 0;
@@ -889,17 +1074,15 @@ class Decimator {
 // Learnt clauses persist across rounds, so each retry is cheap. Work is
 // charged in conflict-equivalents: conflicts plus a per-round charge for
 // re-enqueueing the surviving assumptions.
-function coreDropAttempt(p, enc, marg, badRow, badCol, spend) {
-  const dec = new Uint8Array(enc.nVars + 1);
-  for (let v = 1; v <= p.W * p.H; v++) dec[v] = 1;
-  for (const v of enc.decidable) dec[v] = 1;
-  const solver = new Solver(enc.nVars, dec);
+function coreDropAttempt(p, enc, marg, badRow, badCol, spend, solver, thresh = 0.99, want = 28000) {
+  if (!solver) solver = makeSolver(p, enc);
+  solver.cancelUntil(0);
   for (let i = 0; i < p.W * p.H; i++) solver.polarity[i + 1] = marg[i] >= 0.5 ? 1 : -1;
-  for (const c of enc.clauses) solver.addClause(c);
+  solver.orderList = null;
   let assum = [];
-  for (let i = 0; i < marg.length; i++) if (marg[i] > 0.99) assum.push(i + 1); else if (marg[i] < 0.01) assum.push(-(i + 1));
+  for (let i = 0; i < marg.length; i++) if (marg[i] > thresh) assum.push(i + 1); else if (marg[i] < 1 - thresh) assum.push(-(i + 1));
   const roundCharge = Math.max(40, Math.ceil(assum.length / 25));
-  const budget = spend(28000);
+  const budget = spend(want);
   if (budget <= 0) return null;
   let spent = 0, rounds = 0;
   const conf = (ci) => Math.abs(marg[ci] - 0.5);
@@ -922,6 +1105,64 @@ function coreDropAttempt(p, enc, marg, badRow, badCol, spend) {
       if (drop.size >= 3) break;
       if ((badRow[Math.floor(ci / p.W)] || badCol[ci % p.W]) && conf(ci) < 0.495) drop.add(ci);
     }
+    assum = assum.filter((lit) => !drop.has(Math.abs(lit) - 1));
+    if (!assum.length) break;
+  }
+  spend(-(budget - Math.min(spent, budget)));
+  return null;
+}
+
+// Good-line fixing: assume the strong BP cells whose row AND column are both
+// satisfied by the rounded grid. Those cells are almost surely correct (a
+// wrong strong cell usually breaks at least one of its lines), so the
+// assumption set is far cleaner than all strong cells, and CDCL under it
+// either finishes immediately or returns a core naming the bad assumptions.
+// Drop the weakest quarter of each core and retry; per-round budgets escalate
+// as assumptions thin out. Learnt clauses persist across rounds.
+function goodLineAttempt(p, enc, marg, rounded, badRow, badCol, spend, solver, want = 60000) {
+  if (!solver) solver = makeSolver(p, enc);
+  solver.cancelUntil(0);
+  for (let i = 0; i < p.W * p.H; i++) solver.polarity[i + 1] = marg[i] >= 0.5 ? 1 : -1;
+  solver.orderList = null;
+  let assum = [];
+  for (let y = 0; y < p.H; y++) {
+    if (badRow[y]) continue;
+    for (let x = 0; x < p.W; x++) {
+      if (badCol[x]) continue;
+      const ci = y * p.W + x;
+      if (Math.abs(marg[ci] - 0.5) > 0.49) assum.push(rounded[ci] === 1 ? ci + 1 : -(ci + 1));
+    }
+  }
+  if (!assum.length) return null;
+  // When BP's rounded grid violates most lines, good-line assumptions are
+  // sparse and noisy; cap the spend so phase 2 and rescue keep their share.
+  let bad = 0;
+  for (const b of badRow) bad += b;
+  for (const b of badCol) bad += b;
+  if (bad > 60) want = Math.min(want, 30000);
+  const budget = spend(want);
+  if (budget <= 0) return null;
+  const conf = (ci) => Math.abs(marg[ci] - 0.5);
+  let spent = 0, rounds = 0;
+  while (spent < budget && rounds < 300) {
+    rounds++;
+    const roundCharge = Math.max(40, Math.ceil(assum.length / 15));
+    const perRound = Math.min(20000 * (1 + Math.floor(rounds / 8)), budget - spent);
+    if (perRound <= 0) break;
+    const before = solver.conflicts;
+    const r = solver.solveAssumptions(assum, perRound);
+    spent += (solver.conflicts - before) + roundCharge;
+    if (r.status === 'sat') {
+      const grid = new Int8Array(p.W * p.H);
+      for (let i = 0; i < grid.length; i++) { const a = solver.assign[i + 1]; grid[i] = a !== 0 ? (a > 0 ? 1 : 0) : (marg[i] >= 0.5 ? 1 : 0); }
+      spend(-(budget - Math.min(spent, budget)));
+      return verifyGrid(p, grid) ? grid : null;
+    }
+    if (r.status === 'budget') continue;
+    if (!r.core.length) break;
+    const coreCells = r.core.map((lit) => Math.abs(lit) - 1);
+    coreCells.sort((a, b) => conf(a) - conf(b) || a - b);
+    const drop = new Set(coreCells.slice(0, Math.max(3, Math.floor(coreCells.length / 4))));
     assum = assum.filter((lit) => !drop.has(Math.abs(lit) - 1));
     if (!assum.length) break;
   }
@@ -980,12 +1221,25 @@ function prepLarge(p, spend) {
 }
 
 // Phase 2 for a large puzzle the core-drop pass could not finish: BP-order
-// CDCL, decimation with a CDCL oracle, then plain CDCL.
+// CDCL, decimation with a CDCL oracle, then plain CDCL. All attempts share
+// one solver (learnt clauses persist). Returns a verified grid or null;
+// an unverified grid is never returned as an answer.
 function solveLargePhase2(ctx, spend) {
-  const { p, enc, bp, iterCost, marg, rounded } = ctx;
-  const attempt = (want, opts) => { const g = spend(want); const rr = cdclAttempt(p, enc, { ...opts, budget: g }); spend(-(g - rr.conflicts)); return rr; };
-  // A2: CDCL with BP decision order.
-  let r = attempt(40000, { marg, units: [], order: true });
+  const { p, enc, bp, iterCost, marg } = ctx;
+  if (!ctx.solver) ctx.solver = makeSolver(p, enc);
+  // Fair-share cap: this puzzle may draw at most ctx.fairCap of pool in
+  // phase 2, so one hard large cannot starve the others (or the rescue
+  // sweep's reserve). Refunds restore fair share as well as pool.
+  let fairLeft = ctx.fairCap ?? Infinity;
+  const fspend = (n) => {
+    if (n < 0) { fairLeft -= n; return spend(n); }
+    const g = spend(Math.min(n, Math.max(fairLeft, 0)));
+    fairLeft -= g;
+    return g;
+  };
+  const attempt = (want, opts) => { const g = fspend(want); const rr = attemptWith(ctx.solver, p, { ...opts, budget: g }); fspend(-(g - rr.conflicts)); return rr; };
+  // A2: CDCL with BP decision order (budget scales with fair share).
+  let r = attempt(Math.max(40000, Math.floor((ctx.fairCap ?? 40000) * 0.45)), { marg, units: [], order: true });
   if (r.solved && verifyGrid(p, r.grid)) return r.grid;
   // A3: decimation with a CDCL oracle: when the decimated fixings prove
   // unsatisfiable, bisect the last batch and continue. Decimation's GAC
@@ -994,9 +1248,10 @@ function solveLargePhase2(ctx, spend) {
   const dec = new Decimator(bp);
   let oracleLeft = 40000;
   for (let k = 0; k < 3; k++) {
+    if (fairLeft < 15000) break; // decimation wall must stay pool-funded
     const itersBefore = bp.itersUsed;
     const st = dec.run(20, 40);
-    spend((bp.itersUsed - itersBefore) * iterCost + 12000);
+    fspend((bp.itersUsed - itersBefore) * iterCost + 12000);
     if (st === 'done') {
       const grid = new Int8Array(p.W * p.H);
       for (let i = 0; i < grid.length; i++) grid[i] = bp.fixed[i] === 1 ? 1 : 0;
@@ -1016,7 +1271,54 @@ function solveLargePhase2(ctx, spend) {
   // A4: plain CDCL (line-probability phases) as last resort.
   r = attempt(55000, { marg: null, units: [], order: false });
   if (r.solved && verifyGrid(p, r.grid)) return r.grid;
-  return rounded;
+  return null;
+}
+
+// Rescue for a puzzle still unsolved after its main phases: spend leftover
+// pool on wider core-drop passes (relaxed BP-confidence thresholds assume
+// more cells, so cores name fewer, more relevant culprits), a decimation
+// retry from a clean slate, and one large BP-order CDCL attempt. Every
+// attempt is pool-funded and deterministic; returns a verified grid or null.
+function rescueLarge(ctx, spend) {
+  const { p, enc, bp, iterCost, marg, badRow, badCol } = ctx;
+  if (!ctx.solver) ctx.solver = makeSolver(p, enc);
+  const gl = goodLineAttempt(p, enc, marg, ctx.rounded, badRow, badCol, spend, ctx.solver, 90000);
+  if (gl) return gl;
+  for (const thresh of [0.95, 0.9]) {
+    const g = coreDropAttempt(p, enc, marg, badRow, badCol, spend, ctx.solver, thresh, 40000);
+    if (g) return g;
+  }
+  bp.undo(0);
+  const dec = new Decimator(bp);
+  for (let k = 0; k < 3; k++) {
+    if (pool < 15000) break; // decimation wall must stay pool-funded
+    const itersBefore = bp.itersUsed;
+    const st = dec.run(30, 80);
+    spend((bp.itersUsed - itersBefore) * iterCost + 16000);
+    if (st === 'done') {
+      const grid = new Int8Array(p.W * p.H);
+      for (let i = 0; i < grid.length; i++) grid[i] = bp.fixed[i] === 1 ? 1 : 0;
+      if (verifyGrid(p, grid)) return grid;
+      break;
+    }
+    if (st !== 'stall') break;
+    const units3 = [];
+    for (let i = 0; i < bp.fixed.length; i++) if (bp.fixed[i] !== -1) units3.push([i, bp.fixed[i]]);
+    if (!units3.length) break;
+    const g = spend(40000);
+    const r = attemptWith(ctx.solver, p, { marg, units: units3, order: false, budget: g });
+    spend(-(g - r.conflicts));
+    if (r.solved && verifyGrid(p, r.grid)) return r.grid;
+    if (!r.unsat) break;
+    if (!dec.backtrack()) break;
+  }
+  const g = spend(120000);
+  if (g > 0) {
+    const r = attemptWith(ctx.solver, p, { marg, units: [], order: true, budget: g });
+    spend(-(g - r.conflicts));
+    if (r.solved && verifyGrid(p, r.grid)) return r.grid;
+  }
+  return null;
 }
 
 const ids = readdirSync(I).sort();
@@ -1029,7 +1331,7 @@ const larges = puzzles.filter((p) => p.W * p.H > 2600)
   .map((p) => ({ p, e: meanEntropy(p) }))
   .sort((a, b) => a.e - b.e)
   .map((x) => x.p);
-let pool = 175000;
+let pool = 230000;
 // spend(n): reserve n from the pool, return the granted amount (<= n, >= 0).
 // spend(-n) refunds. Attempts always get at least a small floor for larges so a
 // starved pool still tries the cheap BP-unit attempt.
@@ -1039,6 +1341,15 @@ function spend(n) {
   pool -= granted;
   return granted;
 }
+// Verified grids only in `grids`; `bestEffort` holds a format-valid grid per
+// puzzle, written only if every search phase and the rescue sweep fail to
+// verify one (a wrong grid scores zero for that puzzle either way, but the
+// batch must still produce a well-formed answer file). Unsolved puzzles keep
+// their prep context in `pending` for the rescue sweep; solved puzzles drop
+// theirs immediately so encodings, BP state and solvers are freed.
+const grids = new Map();
+const bestEffort = new Map();
+const pending = []; // {ctx} in rescue order
 for (const p of smalls) {
   const cells = p.W * p.H;
   const cap = cells <= 900 ? 20000 : 35000;
@@ -1047,42 +1358,65 @@ for (const p of smalls) {
   const enc = encode(p.W, p.H, p.rows, p.cols);
   const r = cdclAttempt(p, enc, { marg: null, units: [], order: false, budget });
   pool += budget - r.conflicts;
-  let grid = r.solved && verifyGrid(p, r.grid) ? r.grid : null;
+  if (r.solved && verifyGrid(p, r.grid)) { grids.set(p.id, r.grid); continue; }
+  // A medium puzzle plain CDCL could not finish gets the large-puzzle
+  // treatment: BP marginals, the core-drop pass, then BP-order CDCL.
+  const ctx = prepLarge(p, spend);
+  bestEffort.set(p.id, ctx.rounded);
+  if (verifyGrid(p, ctx.rounded)) { grids.set(p.id, ctx.rounded); continue; }
+  ctx.solver = makeSolver(p, ctx.enc);
+  let grid = goodLineAttempt(p, ctx.enc, ctx.marg, ctx.rounded, ctx.badRow, ctx.badCol, spend, ctx.solver)
+    ?? coreDropAttempt(p, ctx.enc, ctx.marg, ctx.badRow, ctx.badCol, spend, ctx.solver);
   if (!grid) {
-    // A medium puzzle plain CDCL could not finish gets the large-puzzle
-    // treatment: BP marginals, the core-drop pass, then BP-order CDCL.
-    const ctx = prepLarge(p, spend);
-    grid = verifyGrid(p, ctx.rounded) ? ctx.rounded
-      : coreDropAttempt(p, ctx.enc, ctx.marg, ctx.badRow, ctx.badCol, spend);
-    if (!grid) {
-      const g2 = spend(80000);
-      const r2 = cdclAttempt(p, ctx.enc, { marg: ctx.marg, units: [], order: true, budget: g2 });
-      spend(-(g2 - r2.conflicts));
-      if (r2.solved && verifyGrid(p, r2.grid)) grid = r2.grid;
-    }
-    if (!grid) grid = probGrid(p);
+    const g2 = spend(80000);
+    const r2 = attemptWith(ctx.solver, p, { marg: ctx.marg, units: [], order: true, budget: g2 });
+    spend(-(g2 - r2.conflicts));
+    if (r2.solved && verifyGrid(p, r2.grid)) grid = r2.grid;
   }
-  const rows = [];
-  for (let y = 0; y < p.H; y++) { let row = ''; for (let x = 0; x < p.W; x++) row += grid[y * p.W + x] === 1 ? '#' : '.'; rows.push(row); }
-  mkdirSync(join(O, p.id), { recursive: true });
-  writeFileSync(join(O, p.id, 'solution.txt'), rows.join('\n') + '\n');
+  if (grid) grids.set(p.id, grid); else pending.push(ctx);
 }
-// Larges in two phases: the cheap core-drop pass runs on every large first
-// (it finishes most of them for a few hundred conflicts), so the shared pool
-// is still there for the hard ones in phase 2.
-const largeCtx = larges.map((p) => prepLarge(p, spend));
-const largeGrids = new Map();
-for (const ctx of largeCtx) {
-  if (verifyGrid(ctx.p, ctx.rounded)) { largeGrids.set(ctx.p.id, ctx.rounded); continue; }
-  const g = coreDropAttempt(ctx.p, ctx.enc, ctx.marg, ctx.badRow, ctx.badCol, spend);
-  if (g) largeGrids.set(ctx.p.id, g);
-}
-for (const ctx of largeCtx) {
-  if (largeGrids.has(ctx.p.id)) continue;
-  largeGrids.set(ctx.p.id, solveLargePhase2(ctx, spend));
-}
+// Larges: prep and the cheap core-drop pass run per puzzle first (core-drop
+// finishes most larges for a few hundred conflicts), so the shared pool is
+// still there for the hard ones in phase 2. A solved large's context is
+// dropped at once; only unsolved larges keep theirs.
+const pendingLarges = [];
 for (const p of larges) {
-  const grid = largeGrids.get(p.id);
+  const ctx = prepLarge(p, spend);
+  bestEffort.set(p.id, ctx.rounded);
+  if (verifyGrid(p, ctx.rounded)) { grids.set(p.id, ctx.rounded); continue; }
+  ctx.solver = makeSolver(p, ctx.enc);
+  let badLines = 0;
+  for (const b of ctx.badRow) badLines += b;
+  for (const b of ctx.badCol) badLines += b;
+  const g = goodLineAttempt(p, ctx.enc, ctx.marg, ctx.rounded, ctx.badRow, ctx.badCol, spend, ctx.solver)
+    ?? (badLines > 60 ? null : coreDropAttempt(p, ctx.enc, ctx.marg, ctx.badRow, ctx.badCol, spend, ctx.solver));
+  if (g) grids.set(p.id, g); else pendingLarges.push(ctx);
+}
+// Phase 2 with fair shares: each pending large may draw an equal share of
+// the pool above a rescue reserve, recomputed as the pool changes, so no
+// single hard puzzle starves the rest.
+const RESCUE_RESERVE = 40000;
+for (let idx = 0; idx < pendingLarges.length; idx++) {
+  const ctx = pendingLarges[idx];
+  ctx.fairCap = Math.max(20000, Math.floor((pool - RESCUE_RESERVE) / (pendingLarges.length - idx)));
+  const g = solveLargePhase2(ctx, spend);
+  if (g) grids.set(ctx.p.id, g); else pending.push(ctx);
+}
+// Rescue sweep: leftover pool goes to wider searches on every puzzle still
+// without a verified grid, larges and mediums alike. A second pass runs
+// while meaningful pool remains (learnt clauses make retries cheaper).
+for (let pass = 0; pass < 2; pass++) {
+  let anyLeft = false;
+  for (const ctx of pending) {
+    if (grids.has(ctx.p.id)) continue;
+    anyLeft = true;
+    const g = rescueLarge(ctx, spend);
+    if (g) grids.set(ctx.p.id, g);
+  }
+  if (!anyLeft || pool < 5000) break;
+}
+for (const p of puzzles) {
+  const grid = grids.get(p.id) ?? bestEffort.get(p.id) ?? probGrid(p);
   const rows = [];
   for (let y = 0; y < p.H; y++) { let row = ''; for (let x = 0; x < p.W; x++) row += grid[y * p.W + x] === 1 ? '#' : '.'; rows.push(row); }
   mkdirSync(join(O, p.id), { recursive: true });
