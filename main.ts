@@ -1287,11 +1287,12 @@ function decimationAttempt(ctx, spend) {
   // Decimation wall must stay pool-funded: only start when the pool can
   // cover a full run's charge (probe by reserving, then refund). The flat
   // GAC charge scales with puzzle size (cascades cost more on big grids).
-  const flat = Math.min(120000, Math.max(20000, Math.round(34000 * Math.pow((p.W * p.H) / 2200, 1.3))));
+  const flat = Math.min(160000, Math.max(20000, Math.round(45000 * Math.pow((p.W * p.H) / 2200, 1.3))));
   const gate = spend(8000);
   spend(-gate);
   if (gate < 8000) {
     if (ctx.decFallbackTried) return null;
+    if (p.W * p.H > 2600) return null;
     ctx.decFallbackTried = true;
     // Pool exhausted: still run one bounded BP+GAC decimation pass without
     // the CDCL oracle. Its wall is capped by the run limits, and on
@@ -1361,8 +1362,23 @@ function solveLargePhase2(ctx, spend) {
   // A2: CDCL with BP decision order (budget scales with fair share; kept
   // modest because BP polarity can also trap CDCL in a wrong basin — the
   // decimation and plain attempts below cover those cases).
-  let r = attempt(Math.max(20000, Math.floor((ctx.fairCap ?? 40000) * 0.25)), { marg, units: [], order: true });
+  let r = attempt(Math.max(20000, Math.floor((ctx.fairCap ?? 40000) * 0.15)), { marg, units: [], order: true });
   if (r.solved && verifyGrid(p, r.grid)) return r.grid;
+  // A4: plain CDCL (line-probability phases) with a real budget. BP polarity
+  // can steer CDCL into a wrong basin on structured puzzles; plain CDCL
+  // ignores BP and sometimes finishes where every BP-guided attempt fails.
+  if (!ctx.plainSolver) ctx.plainSolver = makeSolver(p, enc);
+  {
+    const g = fspend(200000);
+    r = attemptWith(ctx.plainSolver, p, { marg: null, units: [], order: false, budget: g });
+    fspend(-(g - r.conflicts));
+  }
+  if (r.solved && verifyGrid(p, r.grid)) return r.grid;
+  // A budget-exhausted plain search resumes exactly where it stopped on
+  // the next attempt — but only if no assumption-based attempt runs in
+  // between (those reset the trail). If plain is mid-trajectory, defer
+  // decimation to the rescue sweep, which continues plain first.
+  if (ctx.plainSolver.atBudget) return null;
   // A3: decimation with a CDCL oracle (generous caps; see decimationAttempt).
   // Its draw is capped at 40% of the fair share so the plain attempt below
   // keeps a real budget.
@@ -1370,7 +1386,7 @@ function solveLargePhase2(ctx, spend) {
   const dec = new Decimator(bp);
   let oracleLeft = 60000;
   let decSpent = 0;
-  const decCap = Math.floor((ctx.fairCap ?? 40000) * 0.5);
+  const decCap = Math.floor((ctx.fairCap ?? 40000) * 0.35);
   for (let k = 0; k < 3; k++) {
     if (fairLeft < 6000) break; // decimation wall must stay pool-funded
     if (k > 0 && decSpent >= decCap) break;
@@ -1398,11 +1414,6 @@ function solveLargePhase2(ctx, spend) {
     if (!r.unsat) break;
     if (!dec.backtrack()) break;
   }
-  // A4: plain CDCL (line-probability phases) with a real budget. BP polarity
-  // can steer CDCL into a wrong basin on structured puzzles; plain CDCL
-  // ignores BP and sometimes finishes where every BP-guided attempt fails.
-  r = attempt(90000, { marg: null, units: [], order: false });
-  if (r.solved && verifyGrid(p, r.grid)) return r.grid;
   return null;
 }
 
@@ -1417,9 +1428,10 @@ function rescueLarge(ctx, spend) {
   const { p, enc, marg, badRow, badCol } = ctx;
   if (!ctx.solver) ctx.solver = makeSolver(p, enc);
   const plain = () => {
-    const g = spend(120000);
+    const g = spend(220000);
     if (g <= 0) return null;
-    const r = attemptWith(ctx.solver, p, { marg: null, units: [], order: false, budget: g });
+    if (!ctx.plainSolver) ctx.plainSolver = makeSolver(p, enc);
+    const r = attemptWith(ctx.plainSolver, p, { marg: null, units: [], order: false, budget: g });
     spend(-(g - r.conflicts));
     return r.solved && verifyGrid(p, r.grid) ? r.grid : null;
   };
@@ -1430,10 +1442,10 @@ function rescueLarge(ctx, spend) {
   // A budget-exhausted plain search resumes exactly where it stopped on
   // the next pass — but only if no assumption-based attempt runs in
   // between (those reset the trail). Defer the other attempts.
-  if (plainFirst && ctx.solver.atBudget) return null;
+  if (plainFirst && ctx.plainSolver?.atBudget) return null;
   g = plainFirst ? decimationAttempt(ctx, spend) : plain();
   if (g) return g;
-  if (!plainFirst && ctx.solver.atBudget) return null;
+  if (!plainFirst && ctx.plainSolver?.atBudget) return null;
   g = goodLineAttempt(p, enc, marg, ctx.rounded, badRow, badCol, spend, ctx.solver, 90000);
   if (g) return g;
   for (const thresh of [0.95, 0.9]) {
@@ -1445,6 +1457,16 @@ function rescueLarge(ctx, spend) {
 
 const ids = readdirSync(I).sort();
 const puzzles = ids.map((id) => ({ id, ...parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')) }));
+// Kill-safe placeholders: every puzzle gets a well-formed all-empty
+// answer file before any search starts, so a hard 60s kill still
+// leaves a complete, format-valid output set. Verified grids
+// overwrite their placeholder via recordGrid as they are found.
+for (const p of puzzles) {
+  const rows = [];
+  for (let y = 0; y < p.H; y++) rows.push('.'.repeat(p.W));
+  mkdirSync(join(O, p.id), { recursive: true });
+  writeFileSync(join(O, p.id, 'solution.txt'), rows.join('\n') + '\n');
+}
 // Deterministic work pool in conflict-equivalents (1 BP iteration on a large
 // puzzle costs ~42 conflicts of wall time). Small puzzles first by size, then
 // large puzzles by ascending line-probability entropy.
@@ -1453,7 +1475,7 @@ const larges = puzzles.filter((p) => p.W * p.H > 2600)
   .map((p) => ({ p, e: meanEntropy(p) }))
   .sort((a, b) => a.e - b.e)
   .map((x) => x.p);
-let pool = 330000;
+let pool = 280000;
 // spend(n): reserve n from the pool, return the granted amount (<= n, >= 0).
 // spend(-n) refunds. Attempts always get at least a small floor for larges so a
 // starved pool still tries the cheap BP-unit attempt.
@@ -1474,6 +1496,13 @@ function spend(n) {
 // sweep; solved puzzles drop theirs immediately so encodings, BP state and
 // solvers are freed.
 const grids = new Map();
+function writeGrid(p, grid) {
+  const rows = [];
+  for (let y = 0; y < p.H; y++) { let row = ''; for (let x = 0; x < p.W; x++) row += grid[y * p.W + x] === 1 ? '#' : '.'; rows.push(row); }
+  mkdirSync(join(O, p.id), { recursive: true });
+  writeFileSync(join(O, p.id, 'solution.txt'), rows.join('\n') + '\n');
+}
+function recordGrid(p, grid) { grids.set(p.id, grid); writeGrid(p, grid); }
 const pending = []; // {ctx} in rescue order
 // Smalls run in two passes. Pass A: a first plain CDCL attempt for puzzles
 // up to 1500 cells (bigger ones almost never finish there; the 40-50 band
@@ -1495,10 +1524,10 @@ for (const p of smalls) {
       ? attemptWith(medSolver, p, { marg: null, units: [], order: false, budget })
       : cdclAttempt(p, enc, { marg: null, units: [], order: false, budget });
     pool += budget - r.conflicts;
-    if (r.solved && verifyGrid(p, r.grid)) { grids.set(p.id, r.grid); continue; }
+    if (r.solved && verifyGrid(p, r.grid)) { recordGrid(p, r.grid); continue; }
   }
   const ctx = prepLarge(p, spend);
-  if (verifyGrid(p, ctx.rounded)) { grids.set(p.id, ctx.rounded); continue; }
+  if (verifyGrid(p, ctx.rounded)) { recordGrid(p, ctx.rounded); continue; }
   ctx.solver = medSolver ?? makeSolver(p, ctx.enc);
   smallCtxs.push(ctx);
 }
@@ -1539,7 +1568,7 @@ for (const ctx of smallCtxs) {
       ?? goodLineAttempt(p, ctx.enc, ctx.marg, ctx.rounded, ctx.badRow, ctx.badCol, tspend, ctx.solver, 30000);
   }
   ctx.spent = (ctx.spent ?? 0) + (poolBefore - pool);
-  if (grid) grids.set(p.id, grid); else pending.push(ctx);
+  if (grid) recordGrid(p, grid); else pending.push(ctx);
 }
 // Larges: prep and the cheap core-drop pass run per puzzle first (core-drop
 // finishes most larges for a few hundred conflicts), so the shared pool is
@@ -1548,14 +1577,15 @@ for (const ctx of smallCtxs) {
 const pendingLarges = [];
 for (const p of larges) {
   const ctx = prepLarge(p, spend);
-  if (verifyGrid(p, ctx.rounded)) { grids.set(p.id, ctx.rounded); continue; }
-  ctx.solver = makeSolver(p, ctx.enc);
+  if (verifyGrid(p, ctx.rounded)) { recordGrid(p, ctx.rounded); continue; }
   let badLines = 0;
   for (const b of ctx.badRow) badLines += b;
   for (const b of ctx.badCol) badLines += b;
-  const g = goodLineAttempt(p, ctx.enc, ctx.marg, ctx.rounded, ctx.badRow, ctx.badCol, spend, ctx.solver, 25000)
-    ?? (badLines > 60 ? null : coreDropAttempt(p, ctx.enc, ctx.marg, ctx.badRow, ctx.badCol, spend, ctx.solver));
-  if (g) grids.set(p.id, g); else pendingLarges.push(ctx);
+  const prepSolver = makeSolver(p, ctx.enc);
+  const g = goodLineAttempt(p, ctx.enc, ctx.marg, ctx.rounded, ctx.badRow, ctx.badCol, spend, prepSolver, 25000)
+    ?? (badLines > 60 ? null : coreDropAttempt(p, ctx.enc, ctx.marg, ctx.badRow, ctx.badCol, spend, prepSolver));
+  ctx.solver = makeSolver(p, ctx.enc);
+  if (g) recordGrid(p, g); else pendingLarges.push(ctx);
 }
 // Phase 2 with fair shares: each pending large may draw an equal share of
 // the pool above a rescue reserve, recomputed as the pool changes, so no
@@ -1563,11 +1593,12 @@ for (const p of larges) {
 const RESCUE_RESERVE = 40000;
 for (let idx = 0; idx < pendingLarges.length; idx++) {
   const ctx = pendingLarges[idx];
-  ctx.fairCap = Math.min(150000, Math.max(20000, Math.floor((pool - RESCUE_RESERVE) / (pendingLarges.length - idx))));
+  const reserve = RESCUE_RESERVE + 45000 * (pendingLarges.length - idx - 1);
+  ctx.fairCap = Math.min(200000, Math.max(30000, pool - reserve));
   const poolBefore = pool;
   const g = solveLargePhase2(ctx, spend);
   ctx.spent = (ctx.spent ?? 0) + (poolBefore - pool);
-  if (g) grids.set(ctx.p.id, g); else pending.push(ctx);
+  if (g) recordGrid(ctx.p, g); else { if (ctx.plainSolver && !ctx.plainSolver.atBudget) ctx.plainSolver = null; if (ctx.plainSolver?.atBudget) ctx.solver = null; pending.push(ctx); }
 }
 // Rescue sweep: leftover pool goes to wider searches on every puzzle still
 // without a verified grid, larges and mediums alike. Each pending puzzle
@@ -1577,14 +1608,15 @@ for (let idx = 0; idx < pendingLarges.length; idx++) {
 // A per-puzzle lifetime cap (treatment/phase-2 draws included) bounds the
 // wall time any single unsolvable puzzle can consume across all passes.
 const PUZZLE_CAP = 200000;
-for (let pass = 0; pass < 3; pass++) {
+const LARGE_PUZZLE_CAP = 280000;
+for (let pass = 0; pass < 4; pass++) {
   let anyLeft = false;
   for (let i = 0; i < pending.length; i++) {
     const ctx = pending[i];
     if (grids.has(ctx.p.id)) continue;
     anyLeft = true;
-    const capLeft = Math.max(15000, PUZZLE_CAP - (ctx.spent ?? 0));
-    let shareLeft = Math.min(capLeft, Math.max(30000, Math.floor(pool / (pending.length - i))));
+    const capLeft = Math.max(15000, (ctx.p.W * ctx.p.H > 1500 ? LARGE_PUZZLE_CAP : PUZZLE_CAP) - (ctx.spent ?? 0));
+    let shareLeft = Math.min(capLeft, Math.max(30000, pool - 40000 * (pending.length - i - 1)));
     const capped = (n) => {
       if (n < 0) { shareLeft -= n; return spend(n); }
       const g = spend(Math.min(n, Math.max(shareLeft, 0)));
@@ -1594,7 +1626,8 @@ for (let pass = 0; pass < 3; pass++) {
     const poolBefore = pool;
     const g = rescueLarge(ctx, capped);
     ctx.spent = (ctx.spent ?? 0) + (poolBefore - pool);
-    if (g) grids.set(ctx.p.id, g);
+    if (g) recordGrid(ctx.p, g);
+    else { if (ctx.plainSolver && !ctx.plainSolver.atBudget) ctx.plainSolver = null; ctx.solver = null; }
   }
   if (!anyLeft || pool < 5000) break;
 }
@@ -1602,10 +1635,7 @@ for (const p of puzzles) {
   // Output gate: only a verifyGrid-passed grid is written as the answer.
   // An unsolved puzzle gets an all-empty grid of the right size (scores 0
   // for that puzzle, stays answered in format) — never an unverified
-  // BP-rounded fallback dressed as a solution.
-  const grid = grids.get(p.id) ?? new Int8Array(p.W * p.H);
-  const rows = [];
-  for (let y = 0; y < p.H; y++) { let row = ''; for (let x = 0; x < p.W; x++) row += grid[y * p.W + x] === 1 ? '#' : '.'; rows.push(row); }
-  mkdirSync(join(O, p.id), { recursive: true });
-  writeFileSync(join(O, p.id, 'solution.txt'), rows.join('\n') + '\n');
+  // BP-rounded fallback dressed as a solution. Solved grids were already
+  // written incrementally by recordGrid; this pass only fills the rest.
+  if (!grids.has(p.id)) writeGrid(p, new Int8Array(p.W * p.H));
 }
